@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import sqlite3
 from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, F, types
@@ -9,27 +8,9 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
+from config import ADMIN_ID, BOT_TOKEN, DB_PATH, WORK_END, WORK_START
 
-def load_env(path=".env"):
-    if not os.path.exists(path):
-        return
-    with open(path, encoding="utf-8") as env_file:
-        for line in env_file:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
-
-load_env()
-
-# ================= НАСТРОЙКИ =================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "193350887"))
-
-# Рабочий день: каждый час с 09:00 по 20:00 включительно
-WORK_START = "09:00"
-WORK_END = "20:00"
+# Рабочий день: каждый час с WORK_START по WORK_END включительно
 SLOT_STEP = 60
 DAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 REMINDER_MIN = timedelta(hours=1, minutes=50)
@@ -193,7 +174,7 @@ def ensure_column(cur, table, column, definition):
 
 # --- БАЗА ДАННЫХ (SQLite) ---
 def init_db():
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS services (
@@ -292,7 +273,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 # --- ПРОЦЕСС ЗАПИСИ ---
 def services_markup():
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT id, name, price, duration FROM services")
     services = cur.fetchall()
@@ -307,7 +288,7 @@ def services_markup():
 def dates_markup(duration):
     kb = InlineKeyboardBuilder()
     today = datetime.now()
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     shown_dates = 0
     for i in range(7):
@@ -326,7 +307,7 @@ def dates_markup(duration):
     return with_back(kb, "back_services", 2)
 
 def times_markup(date_str, duration):
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     free_times = free_start_slots(cur, date_str, duration)
     conn.close()
@@ -403,7 +384,7 @@ async def back_times(callback: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(BookingState.choosing_service, F.data.startswith("srv_"))
 async def process_service(callback: types.CallbackQuery, state: FSMContext):
     srv_id = int(callback.data.split("_")[1])
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT name, price, duration FROM services WHERE id = ?", (srv_id,))
     row = cur.fetchone()
@@ -468,7 +449,7 @@ async def process_contact(message: types.Message, state: FSMContext):
     duration = data["duration"]
     end_time = format_hm(parse_hm(data["time"]) + timedelta(minutes=duration))
 
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     # Повторная проверка: окно могло занять пересекающаяся запись
     if not slot_fits(cur, data["date"], data["time"], duration):
@@ -519,7 +500,7 @@ async def process_contact(message: types.Message, state: FSMContext):
 # --- МОИ ЗАПИСИ И ОТМЕНА ---
 @dp.message(F.text == "📋 Мои записи")
 async def my_bookings(message: types.Message):
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT id, service_name, date, time, duration, end_time FROM bookings WHERE user_id = ?", (message.from_user.id,))
     rows = cur.fetchall()
@@ -541,7 +522,7 @@ async def my_bookings(message: types.Message):
 @dp.callback_query(F.data.startswith("cancel_"))
 async def cancel_booking(callback: types.CallbackQuery):
     b_id = int(callback.data.split("_")[1])
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT user_id, service_name, date, time, phone FROM bookings WHERE id = ?", (b_id,))
     row = cur.fetchone()
@@ -620,7 +601,7 @@ def booking_card(row):
     )
 
 def load_bookings():
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         "SELECT id, date, time, end_time, duration, service_name, phone FROM bookings"
@@ -686,7 +667,7 @@ async def adm_add_srv_save(message: types.Message, state: FSMContext):
     if not message.text or not message.text.strip():
         return await message.answer("Напишите текст услуги.")
     name, price, duration = parse_service_input(message.text)
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("INSERT INTO services (name, price, duration) VALUES (?, ?, ?)", (name, price, duration))
     conn.commit()
@@ -702,7 +683,7 @@ async def adm_edit_srv_list(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     await state.clear()
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT id, name, price FROM services")
     rows = cur.fetchall()
@@ -724,7 +705,7 @@ async def adm_edit_srv_start(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     service_id = int(callback.data.split("_", 1)[1])
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT name, price, duration FROM services WHERE id = ?", (service_id,))
     row = cur.fetchone()
@@ -752,7 +733,7 @@ async def adm_edit_srv_save(message: types.Message, state: FSMContext):
     data = await state.get_data()
     text = message.text.strip()
     name, price, duration = parse_service_input(text)
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         "UPDATE services SET name = ?, price = ?, duration = ? WHERE id = ?",
@@ -768,7 +749,7 @@ async def adm_edit_srv_save(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "adm_del_srv")
 async def adm_del_srv_list(callback: types.CallbackQuery):
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT id, name, price, duration FROM services")
     rows = cur.fetchall()
@@ -785,7 +766,7 @@ async def adm_del_srv_list(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("delsrv_"))
 async def adm_del_srv_confirm(callback: types.CallbackQuery):
     s_id = int(callback.data.split("_")[1])
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("DELETE FROM services WHERE id = ?", (s_id,))
     conn.commit()
@@ -838,7 +819,7 @@ async def adm_block_date(callback: types.CallbackQuery):
     if not admin_only(callback):
         return await callback.answer("Недостаточно прав.", show_alert=True)
     date_str = callback.data.split("_", 1)[1]
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     if is_day_blocked(cur, date_str):
         conn.close()
@@ -860,7 +841,7 @@ async def adm_block_day(callback: types.CallbackQuery):
     if not admin_only(callback):
         return await callback.answer("Недостаточно прав.", show_alert=True)
     date_str = callback.data.split("_", 1)[1]
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("DELETE FROM blocked_slots WHERE date = ?", (date_str,))
     cur.execute("INSERT INTO blocked_slots (date, time) VALUES (?, 'ALL')", (date_str,))
@@ -877,7 +858,7 @@ async def adm_block_slot(callback: types.CallbackQuery):
     if not admin_only(callback):
         return await callback.answer("Недостаточно прав.", show_alert=True)
     _, date_str, time_str = callback.data.split("_", 2)
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     if is_day_blocked(cur, date_str):
         conn.close()
@@ -905,7 +886,7 @@ async def adm_block_slot(callback: types.CallbackQuery):
 async def adm_unblock(callback: types.CallbackQuery):
     if not admin_only(callback):
         return await callback.answer("Недостаточно прав.", show_alert=True)
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT id, date, time FROM blocked_slots ORDER BY date, time")
     rows = cur.fetchall()
@@ -924,7 +905,7 @@ async def adm_unblock_one(callback: types.CallbackQuery):
     if not admin_only(callback):
         return await callback.answer("Недостаточно прав.", show_alert=True)
     slot_id = int(callback.data.split("_", 1)[1])
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("DELETE FROM blocked_slots WHERE id = ?", (slot_id,))
     conn.commit()
@@ -947,7 +928,7 @@ async def adm_unblock_one(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("confirm_"))
 async def confirm_visit(callback: types.CallbackQuery):
     booking_id = int(callback.data.split("_", 1)[1])
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         "SELECT user_id, service_name, date, time, phone, user_name FROM bookings WHERE id = ?",
@@ -982,7 +963,7 @@ async def confirm_visit(callback: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("yes24_"))
 async def confirm_visit_24h(callback: types.CallbackQuery):
     booking_id = int(callback.data.split("_", 1)[1])
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         "SELECT user_id, service_name, date, time, phone, user_name FROM bookings WHERE id = ?",
@@ -1012,7 +993,7 @@ async def confirm_visit_24h(callback: types.CallbackQuery):
     await callback.answer("Мастер получил подтверждение")
 
 async def send_reminders_24h():
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
         "SELECT id, user_id, service_name, date, time FROM bookings WHERE reminded_24h = 0 OR reminded_24h IS NULL"
@@ -1039,13 +1020,13 @@ async def send_reminders_24h():
             )
         except Exception:
             continue
-        conn = sqlite3.connect("booking.db")
+        conn = sqlite3.connect(DB_PATH)
         conn.execute("UPDATE bookings SET reminded_24h = 1 WHERE id = ?", (booking_id,))
         conn.commit()
         conn.close()
 
 async def send_reminders():
-    conn = sqlite3.connect("booking.db")
+    conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT id, user_id, service_name, date, time FROM bookings WHERE reminded = 0")
     rows = cur.fetchall()
@@ -1071,7 +1052,7 @@ async def send_reminders():
         except Exception:
             logging.exception("Не удалось отправить напоминание по записи %s", booking_id)
             continue
-        conn = sqlite3.connect("booking.db")
+        conn = sqlite3.connect(DB_PATH)
         conn.execute("UPDATE bookings SET reminded = 1 WHERE id = ?", (booking_id,))
         conn.commit()
         conn.close()
