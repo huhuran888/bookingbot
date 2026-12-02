@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 import logging
 import sqlite3
 from datetime import datetime, timedelta
@@ -284,16 +285,25 @@ def services_markup():
         kb.button(text=clip_button(service_caption(name, price)), callback_data=f"srv_{s_id}")
     return with_back(kb, "back_menu", 1)
 
-def dates_markup(duration):
+def dates_markup(duration, full_month=False):
     kb = InlineKeyboardBuilder()
     today = now_local()
+    if full_month:
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        month_end = today.replace(day=last_day, hour=0, minute=0, second=0, microsecond=0)
+        days = []
+        day = today.replace(hour=0, minute=0, second=0, microsecond=0)
+        while day <= month_end:
+            days.append(day)
+            day += timedelta(days=1)
+    else:
+        days = [today + timedelta(days=i) for i in range(7)]
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     shown_dates = 0
-    for i in range(7):
-        day = today + timedelta(days=i)
+    for day in days:
         date_str = day.strftime("%d.%m.%Y")
-        if is_day_blocked(cur, date_str) or not free_start_slots(cur, date_str, duration):
+        if is_day_blocked(cur, date_str) or not free_start_slots(cur, date_str, duration, today):
             continue
         kb.button(
             text=f"{day.strftime('%d.%m')} ({DAYS_RU[day.weekday()]})",
@@ -303,7 +313,13 @@ def dates_markup(duration):
     conn.close()
     if shown_dates == 0:
         return None
-    return with_back(kb, "back_services", 2)
+    kb.adjust(4 if full_month else 2)
+    if full_month:
+        kb.row(types.InlineKeyboardButton(text="📅 Ближайшие 7 дней", callback_data="week_dates"))
+    else:
+        kb.row(types.InlineKeyboardButton(text="📅 Весь месяц", callback_data="month_all"))
+    kb.row(types.InlineKeyboardButton(text="◀️ Назад", callback_data="back_services"))
+    return kb.as_markup()
 
 def times_markup(date_str, duration):
     conn = sqlite3.connect(DB_PATH)
@@ -374,7 +390,7 @@ async def back_times(callback: types.CallbackQuery, state: FSMContext):
         return await callback.answer()
     await state.set_state(BookingState.choosing_time)
     await callback.message.edit_text(
-        f"Дата: <b>{data['date']}</b>\nВыберите время с 9:00 до 20:00:",
+        f"Дата: <b>{data['date']}</b>\nВыберите время с {WORK_START} до {WORK_END}:",
         parse_mode="HTML",
         reply_markup=markup
     )
@@ -407,6 +423,38 @@ async def process_service(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_text("Выберите удобную дату:", reply_markup=markup)
     await callback.answer()
 
+@dp.callback_query(BookingState.choosing_date, F.data == "month_all")
+async def show_month_dates(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    duration = data.get("duration")
+    if not duration:
+        return await back_services(callback, state)
+    markup = dates_markup(duration, full_month=True)
+    if markup is None:
+        await callback.message.edit_text(
+            "До конца месяца свободных дней нет.",
+            reply_markup=back_only("back_services")
+        )
+        return await callback.answer()
+    await callback.message.edit_text("Выберите день до конца месяца:", reply_markup=markup)
+    await callback.answer()
+
+@dp.callback_query(BookingState.choosing_date, F.data == "week_dates")
+async def show_week_dates(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    duration = data.get("duration")
+    if not duration:
+        return await back_services(callback, state)
+    markup = dates_markup(duration)
+    if markup is None:
+        await callback.message.edit_text(
+            "На ближайшие 7 дней свободных часов нет.",
+            reply_markup=back_only("back_services")
+        )
+        return await callback.answer()
+    await callback.message.edit_text("Выберите удобную дату:", reply_markup=markup)
+    await callback.answer()
+
 @dp.callback_query(BookingState.choosing_date, F.data.startswith("date_"))
 async def process_date(callback: types.CallbackQuery, state: FSMContext):
     chosen_date = callback.data.split("_", 1)[1]
@@ -423,7 +471,7 @@ async def process_date(callback: types.CallbackQuery, state: FSMContext):
 
     await state.set_state(BookingState.choosing_time)
     await callback.message.edit_text(
-        f"Дата: <b>{chosen_date}</b>\nВыберите время с 9:00 до 20:00:",
+        f"Дата: <b>{chosen_date}</b>\nВыберите время с {WORK_START} до {WORK_END}:",
         parse_mode="HTML",
         reply_markup=markup
     )
