@@ -3,12 +3,11 @@ import logging
 import sqlite3
 from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, F, types
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
-from config import ADMIN_ID, BOT_TOKEN, DB_PATH, WORK_END, WORK_START
+from config import ADMIN_ID, BOT_TOKEN, DB_PATH, WORK_END, WORK_START, now_local
 
 # Рабочий день: каждый час с WORK_START по WORK_END включительно
 SLOT_STEP = 60
@@ -84,11 +83,11 @@ def slot_fits(cur, date_str, time_str, duration):
     return True
 
 def slot_already_passed(date_str, time_str, now=None):
-    now = now or datetime.now()
+    now = now or now_local()
     return booking_start(date_str, time_str) <= now
 
 def free_start_slots(cur, date_str, duration, now=None):
-    now = now or datetime.now()
+    now = now or now_local()
     return [
         slot for slot in all_start_slots()
         if not slot_already_passed(date_str, slot, now) and slot_fits(cur, date_str, slot, duration)
@@ -101,7 +100,7 @@ def closable_slots(cur, date_str):
     cur.execute("SELECT time, duration, end_time FROM bookings WHERE date = ?", (date_str,))
     occupied = [booking_bounds(time_str, duration, end_time) for time_str, duration, end_time in cur.fetchall()]
     slots = []
-    now = datetime.now()
+    now = now_local()
     for slot in all_start_slots():
         if slot_already_passed(date_str, slot, now) or slot in blocked:
             continue
@@ -287,7 +286,7 @@ def services_markup():
 
 def dates_markup(duration):
     kb = InlineKeyboardBuilder()
-    today = datetime.now()
+    today = now_local()
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     shown_dates = 0
@@ -578,7 +577,7 @@ async def back_admin(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
 
 def split_bookings(rows, now=None):
-    now = now or datetime.now()
+    now = now or now_local()
     actual, past = [], []
     for row in rows:
         _, date_str, time_str, end_time, duration = row[:5]
@@ -800,7 +799,7 @@ async def adm_block(callback: types.CallbackQuery):
     if not admin_only(callback):
         return await callback.answer("Недостаточно прав.", show_alert=True)
     kb = InlineKeyboardBuilder()
-    today = datetime.now()
+    today = now_local()
     for i in range(14):
         day = today + timedelta(days=i)
         date_str = day.strftime("%d.%m.%Y")
@@ -1001,7 +1000,7 @@ async def send_reminders_24h():
     rows = cur.fetchall()
     conn.close()
 
-    now = datetime.now()
+    now = now_local()
     for booking_id, user_id, service, date_str, time_str in rows:
         try:
             if not reminder_24h_is_due(date_str, time_str, now):
@@ -1013,12 +1012,16 @@ async def send_reminders_24h():
         kb.button(text="❌ Отменить запись", callback_data=f"cancel_{booking_id}")
         kb.adjust(2)
         try:
-            await bot.send_message(
-                user_id,
-                f"⏰ Напоминаем! Завтра в {time_str} у вас запись на {service}. Подтвердите, пожалуйста, визит!",
-                reply_markup=kb.as_markup()
+            await asyncio.wait_for(
+                bot.send_message(
+                    user_id,
+                    f"⏰ Напоминаем! Завтра в {time_str} у вас запись на {service}. Подтвердите, пожалуйста, визит!",
+                    reply_markup=kb.as_markup()
+                ),
+                timeout=20,
             )
         except Exception:
+            logging.exception("Не удалось отправить суточное напоминание по записи %s", booking_id)
             continue
         conn = sqlite3.connect(DB_PATH)
         conn.execute("UPDATE bookings SET reminded_24h = 1 WHERE id = ?", (booking_id,))
@@ -1032,7 +1035,7 @@ async def send_reminders():
     rows = cur.fetchall()
     conn.close()
 
-    now = datetime.now()
+    now = now_local()
     for booking_id, user_id, service, date_str, time_str in rows:
         try:
             if not reminder_is_due(date_str, time_str, now):
@@ -1044,11 +1047,15 @@ async def send_reminders():
         kb.button(text="❌ Отменить запись", callback_data=f"cancel_{booking_id}")
         kb.adjust(2)
         try:
-            await bot.send_message(
-                user_id,
-                f"⏰ Напоминаем! Вы записаны сегодня на {service} в {time_str}. Ждём вас!",
-                reply_markup=kb.as_markup()
+            await asyncio.wait_for(
+                bot.send_message(
+                    user_id,
+                    f"⏰ Напоминаем! Вы записаны сегодня на {service} в {time_str}. Ждём вас!",
+                    reply_markup=kb.as_markup()
+                ),
+                timeout=20,
             )
+            logging.info("Напоминание отправлено: запись %s на %s %s", booking_id, date_str, time_str)
         except Exception:
             logging.exception("Не удалось отправить напоминание по записи %s", booking_id)
             continue
@@ -1073,20 +1080,26 @@ async def fallback_message(message: types.Message):
     )
 
 # --- ЗАПУСК ---
+async def reminder_loop():
+    while True:
+        try:
+            await send_reminders()
+            await send_reminders_24h()
+        except Exception:
+            logging.exception("Ошибка проверки напоминаний")
+        await asyncio.sleep(60)
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     if not BOT_TOKEN:
         raise SystemExit("В .env не задан BOT_TOKEN")
     init_db()
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(send_reminders, "interval", minutes=5, next_run_time=datetime.now().astimezone())
-    scheduler.add_job(send_reminders_24h, "interval", minutes=10, next_run_time=datetime.now().astimezone())
-    scheduler.start()
+    loop_task = asyncio.create_task(reminder_loop())
     print("Бот запущен!")
     try:
         await dp.start_polling(bot)
     finally:
-        scheduler.shutdown(wait=False)
+        loop_task.cancel()
 
 if __name__ == "__main__":
     asyncio.run(main())

@@ -1,4 +1,6 @@
 import os
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 
 def load_env(path=".env"):
@@ -34,3 +36,9 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "193350887"))
 WORK_START = as_hour("WORK_START", 9)
 WORK_END = as_hour("WORK_END", 21)
 DB_PATH = os.getenv("DB_PATH", "booking.db")
+TIMEZONE = os.getenv("TIMEZONE", "Europe/Moscow")
+
+
+def now_local():
+    # Время записи хранится без часового пояса, поэтому берём московские часы, а не часы сервера.
+    return datetime.now(ZoneInfo(TIMEZONE)).replace(tzinfo=None)
