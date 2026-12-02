@@ -67,7 +67,7 @@ def blocked_slot_times(cur, date_str):
         times.add(time_str.strip())
     return times
 
-def slot_fits(cur, date_str, time_str, duration):
+def slot_fits(cur, date_str, time_str, duration, service_name=None):
     if is_day_blocked(cur, date_str):
         return False
     start, end = booking_bounds(time_str, duration)
@@ -76,8 +76,13 @@ def slot_fits(cur, date_str, time_str, duration):
         blocked_end = blocked_start + timedelta(minutes=SLOT_STEP)
         if intervals_overlap(start, end, blocked_start, blocked_end):
             return False
-    cur.execute("SELECT time, duration, end_time FROM bookings WHERE date = ?", (date_str,))
-    for booked_time, booked_duration, booked_end in cur.fetchall():
+    cur.execute(
+        "SELECT time, duration, end_time, service_name FROM bookings WHERE date = ?",
+        (date_str,)
+    )
+    for booked_time, booked_duration, booked_end, booked_service in cur.fetchall():
+        if service_name and booked_service != service_name:
+            continue
         booked_start, booked_finish = booking_bounds(booked_time, booked_duration, booked_end)
         if intervals_overlap(start, end, booked_start, booked_finish):
             return False
@@ -87,11 +92,12 @@ def slot_already_passed(date_str, time_str, now=None):
     now = now or now_local()
     return booking_start(date_str, time_str) <= now
 
-def free_start_slots(cur, date_str, duration, now=None):
+def free_start_slots(cur, date_str, duration, now=None, service_name=None):
     now = now or now_local()
     return [
         slot for slot in all_start_slots()
-        if not slot_already_passed(date_str, slot, now) and slot_fits(cur, date_str, slot, duration)
+        if not slot_already_passed(date_str, slot, now)
+        and slot_fits(cur, date_str, slot, duration, service_name)
     ]
 
 def closable_slots(cur, date_str):
@@ -285,7 +291,7 @@ def services_markup():
         kb.button(text=clip_button(service_caption(name, price)), callback_data=f"srv_{s_id}")
     return with_back(kb, "back_menu", 1)
 
-def dates_markup(duration, full_month=False):
+def dates_markup(duration, full_month=False, service_name=None):
     kb = InlineKeyboardBuilder()
     today = now_local()
     if full_month:
@@ -303,7 +309,7 @@ def dates_markup(duration, full_month=False):
     shown_dates = 0
     for day in days:
         date_str = day.strftime("%d.%m.%Y")
-        if is_day_blocked(cur, date_str) or not free_start_slots(cur, date_str, duration, today):
+        if is_day_blocked(cur, date_str) or not free_start_slots(cur, date_str, duration, today, service_name):
             continue
         kb.button(
             text=f"{day.strftime('%d.%m')} ({DAYS_RU[day.weekday()]})",
@@ -321,10 +327,10 @@ def dates_markup(duration, full_month=False):
     kb.row(types.InlineKeyboardButton(text="◀️ Назад", callback_data="back_services"))
     return kb.as_markup()
 
-def times_markup(date_str, duration):
+def times_markup(date_str, duration, service_name=None):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    free_times = free_start_slots(cur, date_str, duration)
+    free_times = free_start_slots(cur, date_str, duration, service_name=service_name)
     conn.close()
     if not free_times:
         return None
@@ -364,7 +370,7 @@ async def back_dates(callback: types.CallbackQuery, state: FSMContext):
     duration = data.get("duration")
     if not duration:
         return await back_services(callback, state)
-    markup = dates_markup(duration)
+    markup = dates_markup(duration, service_name=data.get("service_name"))
     if markup is None:
         await callback.message.edit_text(
             "На ближайшие 7 дней свободных часов нет.",
@@ -380,7 +386,7 @@ async def back_times(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     if not data.get("date") or not data.get("duration"):
         return await back_dates(callback, state)
-    markup = times_markup(data["date"], data["duration"])
+    markup = times_markup(data["date"], data["duration"], data.get("service_name"))
     if markup is None:
         await state.set_state(BookingState.choosing_date)
         await callback.message.edit_text(
@@ -411,7 +417,7 @@ async def process_service(callback: types.CallbackQuery, state: FSMContext):
         service_name=service_caption(row[0], row[1]),
         duration=row[2]
     )
-    markup = dates_markup(row[2])
+    markup = dates_markup(row[2], service_name=service_caption(row[0], row[1]))
     if markup is None:
         await callback.message.edit_text(
             "На ближайшие 7 дней свободных часов нет.",
@@ -429,7 +435,7 @@ async def show_month_dates(callback: types.CallbackQuery, state: FSMContext):
     duration = data.get("duration")
     if not duration:
         return await back_services(callback, state)
-    markup = dates_markup(duration, full_month=True)
+    markup = dates_markup(duration, full_month=True, service_name=data.get("service_name"))
     if markup is None:
         await callback.message.edit_text(
             "До конца месяца свободных дней нет.",
@@ -445,7 +451,7 @@ async def show_week_dates(callback: types.CallbackQuery, state: FSMContext):
     duration = data.get("duration")
     if not duration:
         return await back_services(callback, state)
-    markup = dates_markup(duration)
+    markup = dates_markup(duration, service_name=data.get("service_name"))
     if markup is None:
         await callback.message.edit_text(
             "На ближайшие 7 дней свободных часов нет.",
@@ -461,7 +467,7 @@ async def process_date(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     duration = data["duration"]
     await state.update_data(date=chosen_date)
-    markup = times_markup(chosen_date, duration)
+    markup = times_markup(chosen_date, duration, data.get("service_name"))
     if markup is None:
         await callback.message.edit_text(
             "На эту дату свободных часов уже нет.",
@@ -499,7 +505,7 @@ async def process_contact(message: types.Message, state: FSMContext):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     # Повторная проверка: окно могло занять пересекающаяся запись
-    if not slot_fits(cur, data["date"], data["time"], duration):
+    if not slot_fits(cur, data["date"], data["time"], duration, data.get("service_name")):
         conn.close()
         await state.clear()
         return await message.answer("Упс! Это время только что заняли. Попробуйте выбрать другое окно.")
