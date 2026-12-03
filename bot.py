@@ -15,8 +15,6 @@ SLOT_STEP = 60
 DAYS_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 REMINDER_MIN = timedelta(hours=1, minutes=50)
 REMINDER_MAX = timedelta(hours=2, minutes=10)
-REMINDER_24H_MIN = timedelta(hours=23, minutes=30)
-REMINDER_24H_MAX = timedelta(hours=24, minutes=30)
 # =============================================
 
 bot = Bot(token=BOT_TOKEN)
@@ -139,8 +137,10 @@ def reminder_is_due(date_str, time_str, now):
 
 def reminder_24h_is_due(date_str, time_str, now):
     visit = datetime.strptime(f"{date_str} {time_str}", "%d.%m.%Y %H:%M")
-    delta = visit - now
-    return REMINDER_24H_MIN <= delta <= REMINDER_24H_MAX
+    # Весь предыдущий день, а не один час. Иначе запись днём на утро легко пропускает окно.
+    if visit <= now:
+        return False
+    return visit.date() == now.date() + timedelta(days=1)
 
 def parse_service_input(text, default_duration=60):
     text = (text or "").strip()
