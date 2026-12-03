@@ -282,6 +282,7 @@ class BookingState(StatesGroup):
 class AdminState(StatesGroup):
     adding_service = State()
     editing_service = State()
+    mailing_text = State()
 
 # --- ГЛАВНОЕ МЕНЮ ---
 def main_menu(is_admin=False):
@@ -644,6 +645,7 @@ def admin_markup():
     kb.button(text="🗑 Удалить услугу", callback_data="adm_del_srv")
     kb.button(text="🚫 Закрыть день / окно", callback_data="adm_block")
     kb.button(text="🔓 Открыть закрытое", callback_data="adm_unblock")
+    kb.button(text="📣 Рассылка", callback_data="adm_mail")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -1011,6 +1013,89 @@ async def adm_unblock_one(callback: types.CallbackQuery):
         reply_markup=unblock_keyboard(rows)
     )
     await callback.answer("Открыто")
+
+def broadcast_user_ids(mode):
+    now = now_local()
+    chosen = []
+    seen = set()
+    for row in load_bookings():
+        user_id = row[7]
+        if not user_id or user_id in seen:
+            continue
+        if mode == "future":
+            _, date_str, time_str, end_time, duration = row[:5]
+            finish = booking_finish(date_str, time_str, end_time, duration)
+            if finish <= now:
+                continue
+        seen.add(user_id)
+        chosen.append(user_id)
+    return chosen
+
+@dp.callback_query(F.data == "adm_mail")
+async def adm_mail(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Недостаточно прав.", show_alert=True)
+    await state.clear()
+    future_count = len(broadcast_user_ids("future"))
+    all_count = len(broadcast_user_ids("all"))
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"📅 На будущее ({future_count})", callback_data="mail_future")
+    kb.button(text=f"👥 Все клиенты ({all_count})", callback_data="mail_all")
+    kb.adjust(1)
+    await callback.message.edit_text(
+        "Кому отправить сообщение?\n\n"
+        "«На будущее» — только те, у кого визит ещё не закончился.\n"
+        "«Все клиенты» — все, кто когда-либо записывался.",
+        reply_markup=with_back(kb, "back_admin")
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data.in_({"mail_future", "mail_all"}))
+async def adm_mail_choose(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Недостаточно прав.", show_alert=True)
+    mode = "future" if callback.data == "mail_future" else "all"
+    user_ids = broadcast_user_ids(mode)
+    if not user_ids:
+        await callback.answer("В этом списке никого нет.", show_alert=True)
+        return
+    title = "записанным на будущее" if mode == "future" else "всем клиентам"
+    await state.set_state(AdminState.mailing_text)
+    await state.update_data(mail_ids=user_ids, mail_title=title)
+    await callback.message.edit_text(
+        f"Рассылка {title}: {len(user_ids)} чел.\n\n"
+        "Напишите текст одним сообщением. Его получат только эти люди.",
+        reply_markup=back_only("back_admin")
+    )
+    await callback.answer()
+
+@dp.message(AdminState.mailing_text)
+async def adm_mail_send(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not message.text or not message.text.strip():
+        return await message.answer("Пришлите текст сообщения.")
+    data = await state.get_data()
+    user_ids = data.get("mail_ids") or []
+    title = data.get("mail_title") or "клиентам"
+    await state.clear()
+    if not user_ids:
+        return await message.answer("Список получателей пуст.", reply_markup=main_menu(True))
+    await message.answer(f"Отправляю {title}: {len(user_ids)} чел.")
+    sent = 0
+    failed = 0
+    for user_id in user_ids:
+        try:
+            await bot.send_message(user_id, message.text.strip())
+            sent += 1
+        except Exception:
+            logging.exception("Не удалось отправить рассылку пользователю %s", user_id)
+            failed += 1
+        await asyncio.sleep(0.05)
+    await message.answer(
+        f"Рассылка готова.\nДоставлено: {sent}\nНе дошло: {failed}",
+        reply_markup=admin_markup()
+    )
 
 # --- НАПОМИНАНИЯ ---
 @dp.callback_query(F.data.startswith("confirm_"))
