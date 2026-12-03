@@ -172,6 +172,30 @@ def with_back(kb, callback_data, *sizes):
 def back_only(callback_data):
     return with_back(InlineKeyboardBuilder(), callback_data)
 
+def client_chat_url(user_id, username):
+    nick = (username or "").strip().lstrip("@")
+    if nick:
+        return f"https://t.me/{nick}"
+    if user_id:
+        return f"tg://user?id={user_id}"
+    return None
+
+def write_client_button(user_id, username):
+    url = client_chat_url(user_id, username)
+    if not url:
+        return None
+    nick = (username or "").strip().lstrip("@")
+    text = f"✉️ Написать @{nick}" if nick else "✉️ Написать клиенту"
+    return types.InlineKeyboardButton(text=text, url=url)
+
+def booking_actions(booking_id, user_id, username):
+    kb = InlineKeyboardBuilder()
+    button = write_client_button(user_id, username)
+    if button:
+        kb.row(button)
+    kb.row(types.InlineKeyboardButton(text="❌ Отменить запись", callback_data=f"cancel_{booking_id}"))
+    return kb.as_markup()
+
 def ensure_column(cur, table, column, definition):
     cur.execute(f"PRAGMA table_info({table})")
     columns = {row[1] for row in cur.fetchall()}
@@ -217,6 +241,7 @@ def init_db():
     ensure_column(cur, "bookings", "end_time", "TEXT")
     ensure_column(cur, "bookings", "reminded", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(cur, "bookings", "reminded_24h", "INTEGER DEFAULT 0")
+    ensure_column(cur, "bookings", "username", "TEXT")
     cur.execute("UPDATE services SET duration = 60 WHERE duration IS NULL OR duration <= 0")
     cur.execute(
         "UPDATE services SET duration = 60 WHERE name = ? AND duration = 90",
@@ -511,8 +536,8 @@ async def process_contact(message: types.Message, state: FSMContext):
         return await message.answer("Упс! Это время только что заняли. Попробуйте выбрать другое окно.")
 
     cur.execute(
-        "INSERT INTO bookings (user_id, user_name, phone, service_name, date, time, duration, end_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (message.from_user.id, message.from_user.full_name, contact_info, data["service_name"], data["date"], data["time"], duration, end_time)
+        "INSERT INTO bookings (user_id, user_name, username, phone, service_name, date, time, duration, end_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (message.from_user.id, message.from_user.full_name, message.from_user.username, contact_info, data["service_name"], data["date"], data["time"], duration, end_time)
     )
     booking_id = cur.lastrowid
     conn.commit()
@@ -533,8 +558,6 @@ async def process_contact(message: types.Message, state: FSMContext):
     )
 
     # Уведомление мастеру (админу)
-    kb_admin = InlineKeyboardBuilder()
-    kb_admin.button(text="❌ Отменить запись", callback_data=f"cancel_{booking_id}")
     try:
         await bot.send_message(
             ADMIN_ID,
@@ -543,7 +566,7 @@ async def process_contact(message: types.Message, state: FSMContext):
             f"📅 Дата: {data['date']} в {data['time']}–{end_time} ({duration} мин)\n"
             f"👤 Клиент: {contact_info} (@{message.from_user.username or 'без_ника'})",
             parse_mode="HTML",
-            reply_markup=kb_admin.as_markup()
+            reply_markup=booking_actions(booking_id, message.from_user.id, message.from_user.username)
         )
     except Exception:
         logging.exception("Не удалось отправить уведомление админу о записи %s", booking_id)
@@ -577,7 +600,7 @@ async def cancel_booking(callback: types.CallbackQuery):
     b_id = int(callback.data.split("_")[1])
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("SELECT user_id, service_name, date, time, phone FROM bookings WHERE id = ?", (b_id,))
+    cur.execute("SELECT user_id, service_name, date, time, phone, username FROM bookings WHERE id = ?", (b_id,))
     row = cur.fetchone()
 
     if not row:
@@ -594,7 +617,15 @@ async def cancel_booking(callback: types.CallbackQuery):
     # Если отменил клиент — сообщаем мастеру, и наоборот
     if callback.from_user.id != ADMIN_ID:
         try:
-            await bot.send_message(ADMIN_ID, f"⚠️ Клиент ({row[4]}) отменил запись на {row[2]} в {row[3]} ({row[1]}).")
+            kb = InlineKeyboardBuilder()
+            button = write_client_button(row[0], row[5] if len(row) > 5 else None)
+            if button:
+                kb.row(button)
+            await bot.send_message(
+                ADMIN_ID,
+                f"⚠️ Клиент ({row[4]}) отменил запись на {row[2]} в {row[3]} ({row[1]}).",
+                reply_markup=kb.as_markup() if button else None,
+            )
         except Exception:
             pass
     else:
@@ -646,18 +677,20 @@ def split_bookings(rows, now=None):
 
 def booking_card(row):
     _, date_str, time_str, end_time, duration, service, phone = row[:7]
+    username = row[8] if len(row) > 8 else None
     finish = end_time or format_hm(parse_hm(time_str) + timedelta(minutes=duration or 60))
+    nick = f" (@{username})" if username else ""
     return (
         f"🔹 <b>{service}</b>\n"
         f"📅 {date_str} в {time_str}–{finish} ({duration or 60} мин)\n"
-        f"👤 {phone}"
+        f"👤 {phone}{nick}"
     )
 
 def load_bookings():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, date, time, end_time, duration, service_name, phone FROM bookings"
+        "SELECT id, date, time, end_time, duration, service_name, phone, user_id, username FROM bookings"
     )
     rows = cur.fetchall()
     conn.close()
@@ -677,9 +710,11 @@ async def adm_list_bookings(callback: types.CallbackQuery):
         reply_markup=back_only("back_admin")
     )
     for row in actual:
-        kb = InlineKeyboardBuilder()
-        kb.button(text="❌ Отменить запись", callback_data=f"cancel_{row[0]}")
-        await callback.message.answer(booking_card(row), parse_mode="HTML", reply_markup=kb.as_markup())
+        await callback.message.answer(
+            booking_card(row),
+            parse_mode="HTML",
+            reply_markup=booking_actions(row[0], row[7], row[8]),
+        )
     await callback.answer()
 
 @dp.callback_query(F.data == "adm_past")
@@ -984,14 +1019,14 @@ async def confirm_visit(callback: types.CallbackQuery):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
-        "SELECT user_id, service_name, date, time, phone, user_name FROM bookings WHERE id = ?",
+        "SELECT user_id, service_name, date, time, phone, user_name, username FROM bookings WHERE id = ?",
         (booking_id,)
     )
     row = cur.fetchone()
     conn.close()
     if not row:
         return await callback.answer("Запись уже удалена.", show_alert=True)
-    user_id, service, date_str, time_str, phone, user_name = row
+    user_id, service, date_str, time_str, phone, user_name, username = row
     if callback.from_user.id != user_id:
         return await callback.answer("Подтвердить визит может только клиент.", show_alert=True)
 
@@ -1007,7 +1042,8 @@ async def confirm_visit(callback: types.CallbackQuery):
             f"✅ Клиент подтвердил визит.\n\n"
             f"🔹 {service}\n"
             f"📅 {date_str} в {time_str}\n"
-            f"👤 {user_name or 'клиент'} ({phone})"
+            f"👤 {user_name or 'клиент'} ({phone})",
+            reply_markup=booking_actions(booking_id, user_id, username),
         )
     except Exception:
         pass
@@ -1019,14 +1055,14 @@ async def confirm_visit_24h(callback: types.CallbackQuery):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute(
-        "SELECT user_id, service_name, date, time, phone, user_name FROM bookings WHERE id = ?",
+        "SELECT user_id, service_name, date, time, phone, user_name, username FROM bookings WHERE id = ?",
         (booking_id,)
     )
     row = cur.fetchone()
     conn.close()
     if not row:
         return await callback.answer("Запись уже удалена.", show_alert=True)
-    user_id, service, date_str, time_str, phone, user_name = row
+    user_id, service, date_str, time_str, phone, user_name, username = row
     if callback.from_user.id != user_id:
         return await callback.answer("Подтвердить визит может только клиент.", show_alert=True)
 
@@ -1039,7 +1075,8 @@ async def confirm_visit_24h(callback: types.CallbackQuery):
             f"✅ Клиент подтвердил завтрашнюю запись.\n\n"
             f"🔹 {service}\n"
             f"📅 {date_str} в {time_str}\n"
-            f"👤 {user_name or 'клиент'} ({phone})"
+            f"👤 {user_name or 'клиент'} ({phone})",
+            reply_markup=booking_actions(booking_id, user_id, username),
         )
     except Exception:
         pass
