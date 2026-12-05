@@ -866,16 +866,30 @@ async def adm_del_srv_confirm(callback: types.CallbackQuery):
 def admin_only(callback: types.CallbackQuery):
     return callback.from_user.id == ADMIN_ID
 
+def is_whole_day(time_str):
+    return not time_str or time_str.strip().upper() == "ALL"
+
 def blocked_label(date_str, time_str):
-    if not time_str or time_str.strip().upper() == "ALL":
-        return f"🔓 {date_str} — весь день"
+    if is_whole_day(time_str):
+        return f"📅 {date_str} — выбрать время"
     return f"🔓 {date_str} {time_str.strip()}"
 
 def unblock_keyboard(rows):
     kb = InlineKeyboardBuilder()
     for slot_id, date_str, time_str in rows:
-        kb.button(text=blocked_label(date_str, time_str), callback_data=f"unblk_{slot_id}")
+        if is_whole_day(time_str):
+            kb.button(text=blocked_label(date_str, time_str), callback_data=f"openday_{slot_id}")
+        else:
+            kb.button(text=blocked_label(date_str, time_str), callback_data=f"unblk_{slot_id}")
     return with_back(kb, "back_admin", 1)
+
+def open_day_keyboard(slot_id):
+    kb = InlineKeyboardBuilder()
+    for slot in all_start_slots():
+        kb.button(text=slot, callback_data=f"openh_{slot_id}_{slot}")
+    kb.adjust(3)
+    kb.row(types.InlineKeyboardButton(text="🔓 Открыть весь день", callback_data=f"unblk_{slot_id}"))
+    return with_back(kb, "adm_unblock")
 
 def block_date_keyboard(date_str, slots):
     kb = InlineKeyboardBuilder()
@@ -985,10 +999,59 @@ async def adm_unblock(callback: types.CallbackQuery):
         await callback.message.edit_text("Закрытых дней и окон нет.", reply_markup=back_only("back_admin"))
         return await callback.answer()
     await callback.message.edit_text(
-        "Нажмите, чтобы снова открыть запись:",
+        "Закрытый день откройте по одному времени. Отдельное окно открывается сразу.",
         reply_markup=unblock_keyboard(rows)
     )
     await callback.answer()
+
+@dp.callback_query(F.data.startswith("openday_"))
+async def adm_open_day_pick(callback: types.CallbackQuery):
+    if not admin_only(callback):
+        return await callback.answer("Недостаточно прав.", show_alert=True)
+    slot_id = int(callback.data.split("_", 1)[1])
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT date, time FROM blocked_slots WHERE id = ?", (slot_id,))
+    row = cur.fetchone()
+    conn.close()
+    if not row or not is_whole_day(row[1]):
+        await callback.answer("Этот день уже открыт по часам.", show_alert=True)
+        return
+    await callback.message.edit_text(
+        f"<b>{row[0]}</b> закрыт целиком.\nВыберите время, которое нужно открыть.",
+        parse_mode="HTML",
+        reply_markup=open_day_keyboard(slot_id)
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("openh_"))
+async def adm_open_one_hour(callback: types.CallbackQuery):
+    if not admin_only(callback):
+        return await callback.answer("Недостаточно прав.", show_alert=True)
+    _, slot_id_text, time_str = callback.data.split("_", 2)
+    slot_id = int(slot_id_text)
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT date, time FROM blocked_slots WHERE id = ?", (slot_id,))
+    row = cur.fetchone()
+    if not row or not is_whole_day(row[1]):
+        conn.close()
+        await callback.answer("Сначала выберите день заново.", show_alert=True)
+        return
+    date_str = row[0]
+    cur.execute("DELETE FROM blocked_slots WHERE date = ?", (date_str,))
+    for slot in all_start_slots():
+        if slot != time_str:
+            cur.execute("INSERT INTO blocked_slots (date, time) VALUES (?, ?)", (date_str, slot))
+    conn.commit()
+    cur.execute("SELECT id, date, time FROM blocked_slots ORDER BY date, time")
+    rows = cur.fetchall()
+    conn.close()
+    await callback.message.edit_text(
+        f"🔓 {date_str} в {time_str} снова открыто для записи.\nОстальные часы этого дня закрыты.",
+        reply_markup=unblock_keyboard(rows)
+    )
+    await callback.answer("Окно открыто")
 
 @dp.callback_query(F.data.startswith("unblk_"))
 async def adm_unblock_one(callback: types.CallbackQuery):
