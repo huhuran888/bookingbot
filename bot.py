@@ -8,7 +8,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
-from config import ADMIN_ID, BOT_TOKEN, DB_PATH, WORK_END, WORK_START, now_local
+from config import ADMIN_IDS, BOT_TOKEN, DB_PATH, WORK_END, WORK_START, now_local
 
 # Рабочий день: каждый час с WORK_START по WORK_END включительно
 SLOT_STEP = 60
@@ -19,6 +19,15 @@ REMINDER_MAX = timedelta(hours=2, minutes=10)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+async def notify_admins(text, reply_markup=None, parse_mode=None, skip_id=None):
+    for admin_id in ADMIN_IDS:
+        if admin_id == skip_id:
+            continue
+        try:
+            await bot.send_message(admin_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+        except Exception:
+            logging.exception("Не удалось отправить сообщение админу %s", admin_id)
 
 def parse_hm(value):
     return datetime.strptime(value, "%H:%M")
@@ -297,7 +306,7 @@ def main_menu(is_admin=False):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
-    is_admin = (message.from_user.id == ADMIN_ID)
+    is_admin = (message.from_user.id in ADMIN_IDS)
     await message.answer(
         "Привет! Выберите действие в меню ниже 👇",
         reply_markup=main_menu(is_admin)
@@ -545,7 +554,7 @@ async def process_contact(message: types.Message, state: FSMContext):
     conn.close()
 
     await state.clear()
-    is_admin = (message.from_user.id == ADMIN_ID)
+    is_admin = (message.from_user.id in ADMIN_IDS)
 
     # Ответ клиенту
     await message.answer(
@@ -558,19 +567,14 @@ async def process_contact(message: types.Message, state: FSMContext):
         reply_markup=main_menu(is_admin)
     )
 
-    # Уведомление мастеру (админу)
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            f"🔔 <b>Новая запись #{booking_id}!</b>\n\n"
-            f"🔹 Услуга: {data['service_name']}\n"
-            f"📅 Дата: {data['date']} в {data['time']}–{end_time} ({duration} мин)\n"
-            f"👤 Клиент: {contact_info} (@{message.from_user.username or 'без_ника'})",
-            parse_mode="HTML",
-            reply_markup=booking_actions(booking_id, message.from_user.id, message.from_user.username)
-        )
-    except Exception:
-        logging.exception("Не удалось отправить уведомление админу о записи %s", booking_id)
+    await notify_admins(
+        f"🔔 <b>Новая запись #{booking_id}!</b>\n\n"
+        f"🔹 Услуга: {data['service_name']}\n"
+        f"📅 Дата: {data['date']} в {data['time']}–{end_time} ({duration} мин)\n"
+        f"👤 Клиент: {contact_info} (@{message.from_user.username or 'без_ника'})",
+        parse_mode="HTML",
+        reply_markup=booking_actions(booking_id, message.from_user.id, message.from_user.username),
+    )
 
     await send_reminders()
 
@@ -615,25 +619,25 @@ async def cancel_booking(callback: types.CallbackQuery):
     await callback.message.edit_text(f"❌ Запись отменена ({row[1]} — {row[2]} в {row[3]}).")
     await callback.answer()
 
-    # Если отменил клиент — сообщаем мастеру, и наоборот
-    if callback.from_user.id != ADMIN_ID:
-        try:
-            kb = InlineKeyboardBuilder()
-            button = write_client_button(row[0], row[5] if len(row) > 5 else None)
-            if button:
-                kb.row(button)
-            await bot.send_message(
-                ADMIN_ID,
-                f"⚠️ Клиент ({row[4]}) отменил запись на {row[2]} в {row[3]} ({row[1]}).",
-                reply_markup=kb.as_markup() if button else None,
-            )
-        except Exception:
-            pass
+    # Если отменил клиент — сообщаем мастерам, и наоборот
+    if callback.from_user.id not in ADMIN_IDS:
+        kb = InlineKeyboardBuilder()
+        button = write_client_button(row[0], row[5] if len(row) > 5 else None)
+        if button:
+            kb.row(button)
+        await notify_admins(
+            f"⚠️ Клиент ({row[4]}) отменил запись на {row[2]} в {row[3]} ({row[1]}).",
+            reply_markup=kb.as_markup() if button else None,
+        )
     else:
         try:
             await bot.send_message(row[0], f"⚠️ Мастер отменил вашу запись на {row[2]} в {row[3]} ({row[1]}).")
         except Exception:
             pass
+        await notify_admins(
+            f"⚠️ Запись отменена: {row[1]}, {row[2]} в {row[3]} ({row[4]}).",
+            skip_id=callback.from_user.id,
+        )
 
 # --- АДМИНКА МАСТЕРА ---
 def admin_markup():
@@ -651,13 +655,13 @@ def admin_markup():
 
 @dp.message(F.text == "🛠 Админка")
 async def admin_panel(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         return
     await message.answer("Панель управления мастера:", reply_markup=admin_markup())
 
 @dp.callback_query(F.data == "back_admin")
 async def back_admin(callback: types.CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     await state.clear()
     await callback.message.edit_text("Панель управления мастера:", reply_markup=admin_markup())
@@ -700,7 +704,7 @@ def load_bookings():
 
 @dp.callback_query(F.data == "adm_list")
 async def adm_list_bookings(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     actual, _past = split_bookings(load_bookings())
     if not actual:
@@ -721,7 +725,7 @@ async def adm_list_bookings(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_past")
 async def adm_past_bookings(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     _actual, past = split_bookings(load_bookings())
     if not past:
@@ -770,7 +774,7 @@ async def adm_add_srv_save(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "adm_edit_srv")
 async def adm_edit_srv_list(callback: types.CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     await state.clear()
     conn = sqlite3.connect(DB_PATH)
@@ -792,7 +796,7 @@ async def adm_edit_srv_list(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("editsrv_"))
 async def adm_edit_srv_start(callback: types.CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     service_id = int(callback.data.split("_", 1)[1])
     conn = sqlite3.connect(DB_PATH)
@@ -816,7 +820,7 @@ async def adm_edit_srv_start(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.message(AdminState.editing_service)
 async def adm_edit_srv_save(message: types.Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         return
     if not message.text or not message.text.strip():
         return await message.answer("Напишите новый текст услуги.")
@@ -864,7 +868,7 @@ async def adm_del_srv_confirm(callback: types.CallbackQuery):
     await callback.message.edit_text("🗑 Услуга удалена.", reply_markup=back_only("back_admin"))
 
 def admin_only(callback: types.CallbackQuery):
-    return callback.from_user.id == ADMIN_ID
+    return callback.from_user.id in ADMIN_IDS
 
 def is_whole_day(time_str):
     return not time_str or time_str.strip().upper() == "ALL"
@@ -1096,7 +1100,7 @@ def broadcast_user_ids(mode):
 
 @dp.callback_query(F.data == "adm_mail")
 async def adm_mail(callback: types.CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     await state.clear()
     future_count = len(broadcast_user_ids("future"))
@@ -1115,7 +1119,7 @@ async def adm_mail(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.in_({"mail_future", "mail_all"}))
 async def adm_mail_choose(callback: types.CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         return await callback.answer("Недостаточно прав.", show_alert=True)
     mode = "future" if callback.data == "mail_future" else "all"
     user_ids = broadcast_user_ids(mode)
@@ -1134,7 +1138,7 @@ async def adm_mail_choose(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.message(AdminState.mailing_text)
 async def adm_mail_send(message: types.Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+    if message.from_user.id not in ADMIN_IDS:
         return
     if not message.text or not message.text.strip():
         return await message.answer("Пришлите текст сообщения.")
@@ -1184,17 +1188,13 @@ async def confirm_visit(callback: types.CallbackQuery):
         f"✅ Вы подтвердили визит: {service}, {date_str} в {time_str}.",
         reply_markup=kb.as_markup()
     )
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            f"✅ Клиент подтвердил визит.\n\n"
-            f"🔹 {service}\n"
-            f"📅 {date_str} в {time_str}\n"
-            f"👤 {user_name or 'клиент'} ({phone})",
-            reply_markup=booking_actions(booking_id, user_id, username),
-        )
-    except Exception:
-        pass
+    await notify_admins(
+        f"✅ Клиент подтвердил визит.\n\n"
+        f"🔹 {service}\n"
+        f"📅 {date_str} в {time_str}\n"
+        f"👤 {user_name or 'клиент'} ({phone})",
+        reply_markup=booking_actions(booking_id, user_id, username),
+    )
     await callback.answer("Мастер получил подтверждение")
 
 @dp.callback_query(F.data.startswith("yes24_"))
@@ -1217,17 +1217,13 @@ async def confirm_visit_24h(callback: types.CallbackQuery):
     kb = InlineKeyboardBuilder()
     kb.button(text="❌ Отменить запись", callback_data=f"cancel_{booking_id}")
     await callback.message.edit_text("Отлично, ждём вас завтра!", reply_markup=kb.as_markup())
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            f"✅ Клиент подтвердил завтрашнюю запись.\n\n"
-            f"🔹 {service}\n"
-            f"📅 {date_str} в {time_str}\n"
-            f"👤 {user_name or 'клиент'} ({phone})",
-            reply_markup=booking_actions(booking_id, user_id, username),
-        )
-    except Exception:
-        pass
+    await notify_admins(
+        f"✅ Клиент подтвердил завтрашнюю запись.\n\n"
+        f"🔹 {service}\n"
+        f"📅 {date_str} в {time_str}\n"
+        f"👤 {user_name or 'клиент'} ({phone})",
+        reply_markup=booking_actions(booking_id, user_id, username),
+    )
     await callback.answer("Мастер получил подтверждение")
 
 async def send_reminders_24h():
@@ -1312,7 +1308,7 @@ async def stale_callback(callback: types.CallbackQuery):
 
 @dp.message()
 async def fallback_message(message: types.Message):
-    is_admin = message.from_user.id == ADMIN_ID
+    is_admin = message.from_user.id in ADMIN_IDS
     await message.answer(
         "Нажмите /start или выберите действие в меню ниже.",
         reply_markup=main_menu(is_admin)

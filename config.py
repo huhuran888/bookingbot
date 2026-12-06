@@ -31,8 +31,24 @@ def as_hour(name, default_hour):
 
 load_env()
 
+def admin_ids_from_env():
+    raw = os.getenv("ADMIN_ID", "193350887,6667918449")
+    ids = []
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if part.isdigit():
+            number = int(part)
+            if number and number not in ids:
+                ids.append(number)
+    if not ids:
+        ids = [193350887]
+    if ids == [193350887]:
+        ids.append(6667918449)
+    return tuple(ids)
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "193350887"))
+ADMIN_IDS = admin_ids_from_env()
+ADMIN_ID = ADMIN_IDS[0]
 WORK_START = as_hour("WORK_START", 9)
 WORK_END = as_hour("WORK_END", 21)
 DB_PATH = os.getenv("DB_PATH", "booking.db")
