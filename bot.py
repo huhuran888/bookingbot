@@ -181,27 +181,13 @@ def with_back(kb, callback_data, *sizes):
 def back_only(callback_data):
     return with_back(InlineKeyboardBuilder(), callback_data)
 
-def client_chat_url(user_id, username):
-    nick = (username or "").strip().lstrip("@")
-    if nick:
-        return f"https://t.me/{nick}"
-    if user_id:
-        return f"tg://user?id={user_id}"
-    return None
-
-def write_client_button(user_id, username):
-    url = client_chat_url(user_id, username)
-    if not url:
-        return None
-    nick = (username or "").strip().lstrip("@")
-    text = f"✉️ Написать @{nick}" if nick else "✉️ Написать клиенту"
-    return types.InlineKeyboardButton(text=text, url=url)
+def bot_write_button(user_id):
+    return types.InlineKeyboardButton(text="✉️ Написать клиенту", callback_data=f"wuser_{user_id}")
 
 def booking_actions(booking_id, user_id, username):
     kb = InlineKeyboardBuilder()
-    button = write_client_button(user_id, username)
-    if button:
-        kb.row(button)
+    if user_id:
+        kb.row(bot_write_button(user_id))
     kb.row(types.InlineKeyboardButton(text="❌ Отменить запись", callback_data=f"cancel_{booking_id}"))
     return kb.as_markup()
 
@@ -292,6 +278,7 @@ class AdminState(StatesGroup):
     adding_service = State()
     editing_service = State()
     mailing_text = State()
+    writing_client = State()
 
 # --- ГЛАВНОЕ МЕНЮ ---
 def main_menu(is_admin=False):
@@ -622,12 +609,10 @@ async def cancel_booking(callback: types.CallbackQuery):
     # Если отменил клиент — сообщаем мастерам, и наоборот
     if callback.from_user.id not in ADMIN_IDS:
         kb = InlineKeyboardBuilder()
-        button = write_client_button(row[0], row[5] if len(row) > 5 else None)
-        if button:
-            kb.row(button)
+        kb.row(bot_write_button(row[0]))
         await notify_admins(
             f"⚠️ Клиент ({row[4]}) отменил запись на {row[2]} в {row[3]} ({row[1]}).",
-            reply_markup=kb.as_markup() if button else None,
+            reply_markup=kb.as_markup(),
         )
     else:
         try:
@@ -1116,6 +1101,40 @@ async def adm_mail(callback: types.CallbackQuery, state: FSMContext):
         reply_markup=with_back(kb, "back_admin")
     )
     await callback.answer()
+
+@dp.callback_query(F.data.startswith("wuser_"))
+async def adm_write_client_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        return await callback.answer("Недостаточно прав.", show_alert=True)
+    user_id = int(callback.data.split("_", 1)[1])
+    await state.set_state(AdminState.writing_client)
+    await state.update_data(client_id=user_id)
+    await callback.message.answer(
+        "Напишите текст одним сообщением. Бот сам отправит его клиенту.",
+        reply_markup=back_only("back_admin"),
+    )
+    await callback.answer()
+
+@dp.message(AdminState.writing_client)
+async def adm_write_client_send(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    if not message.text or not message.text.strip():
+        return await message.answer("Пришлите текст сообщения.")
+    data = await state.get_data()
+    client_id = data.get("client_id")
+    await state.clear()
+    if not client_id:
+        return await message.answer("Клиент не выбран.", reply_markup=admin_markup())
+    try:
+        await bot.send_message(client_id, f"Сообщение от мастера:\n\n{message.text.strip()}")
+    except Exception:
+        logging.exception("Не удалось написать клиенту %s", client_id)
+        return await message.answer(
+            "Бот не смог отправить сообщение. Клиент ещё не нажимал Start или заблокировал бота.",
+            reply_markup=admin_markup(),
+        )
+    await message.answer("Бот отправил сообщение клиенту.", reply_markup=admin_markup())
 
 @dp.callback_query(F.data.in_({"mail_future", "mail_all"}))
 async def adm_mail_choose(callback: types.CallbackQuery, state: FSMContext):
