@@ -205,6 +205,36 @@ def client_reply_markup():
     kb.button(text="↩️ Ответить", callback_data="reply_master")
     return kb.as_markup()
 
+def mark_reply_wait(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS reply_wait (user_id INTEGER PRIMARY KEY)"
+    )
+    conn.execute("INSERT OR REPLACE INTO reply_wait (user_id) VALUES (?)", (user_id,))
+    conn.commit()
+    conn.close()
+
+def clear_reply_wait(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS reply_wait (user_id INTEGER PRIMARY KEY)"
+    )
+    conn.execute("DELETE FROM reply_wait WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+def take_reply_wait(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS reply_wait (user_id INTEGER PRIMARY KEY)"
+    )
+    row = conn.execute("SELECT 1 FROM reply_wait WHERE user_id = ?", (user_id,)).fetchone()
+    if row:
+        conn.execute("DELETE FROM reply_wait WHERE user_id = ?", (user_id,))
+        conn.commit()
+    conn.close()
+    return row is not None
+
 def booking_actions(booking_id, user_id, username):
     kb = InlineKeyboardBuilder()
     add_client_contact_buttons(kb, user_id, username)
@@ -242,6 +272,11 @@ def init_db():
             end_time TEXT,
             reminded INTEGER NOT NULL DEFAULT 0,
             reminded_24h INTEGER DEFAULT 0
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS reply_wait (
+            user_id INTEGER PRIMARY KEY
         )
     """)
     cur.execute("""
@@ -316,6 +351,7 @@ def main_menu(is_admin=False):
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
+    clear_reply_wait(message.from_user.id)
     is_admin = (message.from_user.id in ADMIN_IDS)
     await message.answer(
         "Привет! Выберите действие в меню ниже 👇",
@@ -386,6 +422,7 @@ def times_markup(date_str, duration, service_name=None):
 
 @dp.message(F.text == "📅 Записаться")
 async def start_booking(message: types.Message, state: FSMContext):
+    clear_reply_wait(message.from_user.id)
     markup = services_markup()
     if markup is None:
         return await message.answer("Список услуг пока пуст.")
@@ -1153,9 +1190,10 @@ async def adm_write_client_send(message: types.Message, state: FSMContext):
         await bot.send_message(
             client_id,
             f"{message.text.strip()}\n\n"
-            "Можно ответить кнопкой ниже или ответом на это сообщение.",
+            "Можно ответить кнопкой ниже или просто следующим сообщением.",
             reply_markup=client_reply_markup(),
         )
+        mark_reply_wait(client_id)
     except Exception:
         logging.exception("Не удалось написать клиенту %s", client_id)
         return await message.answer(
@@ -1348,6 +1386,7 @@ async def send_reminders():
 
 async def deliver_client_reply(message: types.Message, state: FSMContext):
     await state.clear()
+    clear_reply_wait(message.from_user.id)
     name = message.from_user.full_name or "клиент"
     nick = f" (@{message.from_user.username})" if message.from_user.username else ""
     kb = InlineKeyboardBuilder()
@@ -1360,11 +1399,10 @@ async def deliver_client_reply(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "reply_master")
 async def client_reply_start(callback: types.CallbackQuery, state: FSMContext):
-    if callback.from_user.id in ADMIN_IDS:
-        return await callback.answer()
     await state.set_state(ClientState.reply_to_master)
-    await callback.message.answer("Напишите ответ одним сообщением.")
+    mark_reply_wait(callback.from_user.id)
     await callback.answer()
+    await bot.send_message(callback.from_user.id, "Напишите ответ одним сообщением.")
 
 @dp.message(ClientState.reply_to_master)
 async def client_reply_send(message: types.Message, state: FSMContext):
@@ -1374,7 +1412,13 @@ async def client_reply_send(message: types.Message, state: FSMContext):
 
 @dp.message(F.reply_to_message.text.contains("Можно ответить кнопкой ниже"), F.text)
 async def client_reply_on_message(message: types.Message, state: FSMContext):
-    if message.from_user.id in ADMIN_IDS:
+    await deliver_client_reply(message, state)
+
+@dp.message(F.text)
+async def client_reply_from_wait(message: types.Message, state: FSMContext):
+    if not message.text or not message.text.strip():
+        raise SkipHandler()
+    if not take_reply_wait(message.from_user.id):
         raise SkipHandler()
     await deliver_client_reply(message, state)
 
