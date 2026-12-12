@@ -202,7 +202,7 @@ def add_client_contact_buttons(kb, user_id, username):
 
 def client_reply_markup():
     kb = InlineKeyboardBuilder()
-    kb.button(text="↩️ Ответить мастеру", callback_data="reply_master")
+    kb.button(text="↩️ Ответить", callback_data="reply_master")
     return kb.as_markup()
 
 def booking_actions(booking_id, user_id, username):
@@ -1152,7 +1152,7 @@ async def adm_write_client_send(message: types.Message, state: FSMContext):
     try:
         await bot.send_message(
             client_id,
-            f"Сообщение от мастера:\n\n{message.text.strip()}\n\n"
+            f"{message.text.strip()}\n\n"
             "Можно ответить кнопкой ниже или ответом на это сообщение.",
             reply_markup=client_reply_markup(),
         )
@@ -1356,14 +1356,14 @@ async def deliver_client_reply(message: types.Message, state: FSMContext):
         f"💬 Ответ клиента {name}{nick}:\n\n{message.text.strip()}",
         reply_markup=kb.as_markup(),
     )
-    await message.answer("Ответ отправлен мастеру.")
+    await message.answer("Ответ отправлен.")
 
 @dp.callback_query(F.data == "reply_master")
 async def client_reply_start(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id in ADMIN_IDS:
         return await callback.answer()
     await state.set_state(ClientState.reply_to_master)
-    await callback.message.answer("Напишите ответ одним сообщением. Мастер увидит его в боте.")
+    await callback.message.answer("Напишите ответ одним сообщением.")
     await callback.answer()
 
 @dp.message(ClientState.reply_to_master)
@@ -1372,7 +1372,7 @@ async def client_reply_send(message: types.Message, state: FSMContext):
         return await message.answer("Напишите ответ текстом.")
     await deliver_client_reply(message, state)
 
-@dp.message(F.reply_to_message.text.contains("Сообщение от мастера"), F.text)
+@dp.message(F.reply_to_message.text.contains("Можно ответить кнопкой ниже"), F.text)
 async def client_reply_on_message(message: types.Message, state: FSMContext):
     if message.from_user.id in ADMIN_IDS:
         raise SkipHandler()
