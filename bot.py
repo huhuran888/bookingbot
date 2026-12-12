@@ -4,6 +4,7 @@ import logging
 import sqlite3
 from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -182,12 +183,31 @@ def back_only(callback_data):
     return with_back(InlineKeyboardBuilder(), callback_data)
 
 def bot_write_button(user_id):
-    return types.InlineKeyboardButton(text="✉️ Написать клиенту", callback_data=f"wuser_{user_id}")
+    return types.InlineKeyboardButton(text="✉️ Написать через бота", callback_data=f"wuser_{user_id}")
+
+def profile_button(user_id, username):
+    nick = (username or "").strip().lstrip("@")
+    if nick:
+        return types.InlineKeyboardButton(text="👤 Написать в профиль", url=f"https://t.me/{nick}")
+    if user_id:
+        return types.InlineKeyboardButton(text="👤 Открыть профиль", url=f"tg://user?id={user_id}")
+    return None
+
+def add_client_contact_buttons(kb, user_id, username):
+    if user_id:
+        kb.row(bot_write_button(user_id))
+    profile = profile_button(user_id, username)
+    if profile:
+        kb.row(profile)
+
+def client_reply_markup():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="↩️ Ответить мастеру", callback_data="reply_master")
+    return kb.as_markup()
 
 def booking_actions(booking_id, user_id, username):
     kb = InlineKeyboardBuilder()
-    if user_id:
-        kb.row(bot_write_button(user_id))
+    add_client_contact_buttons(kb, user_id, username)
     kb.row(types.InlineKeyboardButton(text="❌ Отменить запись", callback_data=f"cancel_{booking_id}"))
     return kb.as_markup()
 
@@ -279,6 +299,9 @@ class AdminState(StatesGroup):
     editing_service = State()
     mailing_text = State()
     writing_client = State()
+
+class ClientState(StatesGroup):
+    reply_to_master = State()
 
 # --- ГЛАВНОЕ МЕНЮ ---
 def main_menu(is_admin=False):
@@ -609,7 +632,7 @@ async def cancel_booking(callback: types.CallbackQuery):
     # Если отменил клиент — сообщаем мастерам, и наоборот
     if callback.from_user.id not in ADMIN_IDS:
         kb = InlineKeyboardBuilder()
-        kb.row(bot_write_button(row[0]))
+        add_client_contact_buttons(kb, row[0], row[5] if len(row) > 5 else None)
         await notify_admins(
             f"⚠️ Клиент ({row[4]}) отменил запись на {row[2]} в {row[3]} ({row[1]}).",
             reply_markup=kb.as_markup(),
@@ -1127,7 +1150,12 @@ async def adm_write_client_send(message: types.Message, state: FSMContext):
     if not client_id:
         return await message.answer("Клиент не выбран.", reply_markup=admin_markup())
     try:
-        await bot.send_message(client_id, f"Сообщение от мастера:\n\n{message.text.strip()}")
+        await bot.send_message(
+            client_id,
+            f"Сообщение от мастера:\n\n{message.text.strip()}\n\n"
+            "Можно ответить кнопкой ниже или ответом на это сообщение.",
+            reply_markup=client_reply_markup(),
+        )
     except Exception:
         logging.exception("Не удалось написать клиенту %s", client_id)
         return await message.answer(
@@ -1317,6 +1345,38 @@ async def send_reminders():
         conn.execute("UPDATE bookings SET reminded = 1 WHERE id = ?", (booking_id,))
         conn.commit()
         conn.close()
+
+async def deliver_client_reply(message: types.Message, state: FSMContext):
+    await state.clear()
+    name = message.from_user.full_name or "клиент"
+    nick = f" (@{message.from_user.username})" if message.from_user.username else ""
+    kb = InlineKeyboardBuilder()
+    add_client_contact_buttons(kb, message.from_user.id, message.from_user.username)
+    await notify_admins(
+        f"💬 Ответ клиента {name}{nick}:\n\n{message.text.strip()}",
+        reply_markup=kb.as_markup(),
+    )
+    await message.answer("Ответ отправлен мастеру.")
+
+@dp.callback_query(F.data == "reply_master")
+async def client_reply_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id in ADMIN_IDS:
+        return await callback.answer()
+    await state.set_state(ClientState.reply_to_master)
+    await callback.message.answer("Напишите ответ одним сообщением. Мастер увидит его в боте.")
+    await callback.answer()
+
+@dp.message(ClientState.reply_to_master)
+async def client_reply_send(message: types.Message, state: FSMContext):
+    if not message.text or not message.text.strip():
+        return await message.answer("Напишите ответ текстом.")
+    await deliver_client_reply(message, state)
+
+@dp.message(F.reply_to_message.text.contains("Сообщение от мастера"), F.text)
+async def client_reply_on_message(message: types.Message, state: FSMContext):
+    if message.from_user.id in ADMIN_IDS:
+        raise SkipHandler()
+    await deliver_client_reply(message, state)
 
 @dp.callback_query()
 async def stale_callback(callback: types.CallbackQuery):
